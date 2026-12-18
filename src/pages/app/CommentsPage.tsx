@@ -77,7 +77,7 @@ export function CommentsPage() {
       const tB = new Date(b.createdAt).getTime();
       return sortOrder === 'newest' ? tB - tA : tA - tB;
     });
-  }, [comments, platformFilter, statusFilter, sortOrder, dateWindow, searchQuery]);
+  }, [comments, platformFilter, statusFilter, sortOrder, dateWindow, searchQuery, refNow]);
 
   const handleSubmitReply = (e: FormEvent, comment: Comment) => {
     e.preventDefault();

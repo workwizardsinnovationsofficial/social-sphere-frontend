@@ -113,7 +113,7 @@ export function DmsPage() {
       const tB = new Date(b.lastMessageAt).getTime();
       return sortOrder === 'newest' ? tB - tA : tA - tB;
     });
-  }, [conversations, platformFilter, statusFilter, sortOrder, dateWindow, searchQuery]);
+  }, [conversations, platformFilter, statusFilter, sortOrder, dateWindow, searchQuery, refNow]);
 
   const activeConversation = selectedConvId
     ? (conversations.find((c) => c.id === selectedConvId) ?? null)

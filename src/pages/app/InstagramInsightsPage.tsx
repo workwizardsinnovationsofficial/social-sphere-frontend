@@ -485,13 +485,15 @@ export function InstagramInsightsPage() {
     void loadAllForPublication();
   }, [loadAllForPublication]);
 
+  const hasInsights = Boolean(insights);
+  const insightsUpdatedAt = insights?.last_updated_at;
   useEffect(() => {
-    if (!publicationId || !insights) return;
+    if (!publicationId || !hasInsights) return;
     void analyticsService
       .getPublicationTrends(publicationId, { range: trendRange })
       .then((t) => setTrends(t))
       .catch(() => undefined);
-  }, [publicationId, trendRange, insights?.last_updated_at]);
+  }, [publicationId, trendRange, hasInsights, insightsUpdatedAt]);
 
   useEffect(() => {
     if (cooldownLeft <= 0) return;
@@ -712,7 +714,7 @@ export function InstagramInsightsPage() {
           .catch(() => undefined);
       })
       .catch(() => undefined);
-  }, [searchParams, setSearchParams, publicationId, trendRange, syncAccounts]);
+  }, [searchParams, setSearchParams, publicationId, trendRange, syncAccounts, targetPlatform]);
 
   const handleReplySubmit = async (e: FormEvent, commentId: string) => {
     e.preventDefault();

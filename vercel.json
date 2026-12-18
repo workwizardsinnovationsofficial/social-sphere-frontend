@@ -5,6 +5,14 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
+      "source": "/api/(.*)",
+      "destination": "https://api.knora.in/api/$1"
+    },
+    {
+      "source": "/health(.*)",
+      "destination": "https://api.knora.in/health$1"
+    },
+    {
       "source": "/((?!assets/|favicon\\.svg|icons\\.svg).*)",
       "destination": "/index.html"
     }

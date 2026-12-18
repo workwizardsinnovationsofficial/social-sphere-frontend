@@ -5,8 +5,19 @@ import type {
   AuthSessionResult,
 } from '../types/api';
 
+const KNORA_FRONTEND_HOSTS = new Set(['knora.in', 'www.knora.in']);
+const LOCAL_URL_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i;
+
+function isKnoraProductionHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  return KNORA_FRONTEND_HOSTS.has(window.location.hostname.toLowerCase());
+}
+
 function normalizeBaseUrl(raw?: string): string {
-  const value = (raw || '/api/v1').trim().replace(/\/+$/, '');
+  const trimmed = (raw || '/api/v1').trim();
+  const value = (
+    isKnoraProductionHost() && LOCAL_URL_RE.test(trimmed) ? '/api/v1' : trimmed
+  ).replace(/\/+$/, '');
   if (!value) return '/api/v1';
   if (value === '/api' || /^https?:\/\/[^/]+$/i.test(value)) {
     return `${value}/api/v1`;
@@ -18,6 +29,12 @@ export const API_BASE_URL = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL);
 
 export function getBackendOrigin(): string {
   const explicit = (import.meta.env.VITE_BACKEND_URL || '').trim().replace(/\/+$/, '');
+  if (isKnoraProductionHost()) {
+    if (explicit && !LOCAL_URL_RE.test(explicit)) {
+      return explicit;
+    }
+    return 'https://api.knora.in';
+  }
   if (explicit) return explicit;
   if (/^https?:\/\//i.test(API_BASE_URL)) {
     try {
@@ -309,7 +326,7 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
     status: res.status,
     code: isGatewayOffline ? 'BACKEND_UNAVAILABLE' : 'HTTP_ERROR',
     message: isGatewayOffline
-      ? `Unable to reach the SocialSphere backend server (HTTP ${res.status}). Start the FastAPI server on http://127.0.0.1:8000.`
+      ? `Unable to reach the SocialSphere backend server (${getBackendOrigin()}, HTTP ${res.status}).`
       : typeof raw === 'string' && raw.trim()
         ? raw.trim()
         : `Request failed with HTTP ${res.status}.`,
