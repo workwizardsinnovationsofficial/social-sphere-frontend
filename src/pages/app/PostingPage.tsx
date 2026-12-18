@@ -76,6 +76,7 @@ import type {
   SocialAccount,
 } from '../../types';
 import type { PostOut, PublishJobOut, PublishStatusResponse } from '../../types/api';
+import { INDIAN_LANGUAGES } from '../../utils/indianLanguages';
 import {
   formatIstDate,
   formatIstTime12h,
@@ -216,15 +217,24 @@ export function PostingPage() {
   const sseUnsubRef = useRef<(() => void) | null>(null);
   const statusPollRef = useRef<number | null>(null);
   const publishIdempotencyRef = useRef<string | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
 
-  // AI generation modal
+  // AI generation controls & confirmation
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const [aiBriefPrompt, setAiBriefPrompt] = useState('');
   const [aiTone, setAiTone] = useState<'professional' | 'engaging' | 'casual' | 'concise'>('engaging');
   const [aiLanguage, setAiLanguage] = useState('English');
   const [aiScope, setAiScope] = useState<'all' | 'active'>('all');
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
-  const [aiOverwriteConfirmOpen, setAiOverwriteConfirmOpen] = useState(false);
+  const [aiGeneratingTargetLabel, setAiGeneratingTargetLabel] = useState<string>('');
+  const [aiPendingConfirmScope, setAiPendingConfirmScope] = useState<{
+    scope: 'all' | 'active';
+    promptOverride?: string;
+    instructions?: string;
+  } | null>(null);
+  const [manuallyEditedPlatforms, setManuallyEditedPlatforms] = useState<
+    Partial<Record<PublishablePlatform, boolean>>
+  >({});
 
   const hasAutoSelectedRef = useRef(false);
   useEffect(() => {
@@ -255,6 +265,10 @@ export function PostingPage() {
       if (statusPollRef.current !== null) {
         window.clearInterval(statusPollRef.current);
         statusPollRef.current = null;
+      }
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort();
+        aiAbortRef.current = null;
       }
     };
   }, []);
@@ -456,11 +470,19 @@ export function PostingPage() {
       }
 
       if (nextComposite.caption !== prevComposite.caption) {
+        setManuallyEditedPlatforms((prev) => ({ ...prev, [platform]: true }));
         if (typeof captionOverrides[platform] === 'string') {
           setCaptionOverrides((prev) => ({ ...prev, [platform]: nextComposite.caption }));
         } else {
           setSharedCaption(nextComposite.caption);
         }
+      }
+      if (
+        nextComposite.title !== prevComposite.title ||
+        nextComposite.hashtags !== prevComposite.hashtags ||
+        nextComposite.tags !== prevComposite.tags
+      ) {
+        setManuallyEditedPlatforms((prev) => ({ ...prev, [platform]: true }));
       }
 
       setPlatformSettings((prev) => ({
@@ -988,7 +1010,10 @@ export function PostingPage() {
       const coverId = variant?.cover_media_id ?? (src.cover_media_id as string | undefined) ?? null;
       const coverList = coverId ? await resolveMediaList([coverId]) : [];
       const pCap = variant?.caption ?? (src.caption as string | undefined) ?? baseSharedCaption;
-      if (pCap !== baseSharedCaption) {
+      const wasAiGen = Boolean(
+        variant?.is_ai_generated ?? variant?.ai_generated ?? src.is_ai_generated,
+      );
+      if (pCap !== baseSharedCaption || wasAiGen) {
         nextOverrides[p] = pCap;
       }
 
@@ -1089,6 +1114,7 @@ export function PostingPage() {
     setMediaEditsByPlatform(nextEdits);
     setCaptionOverrides(nextOverrides);
     setPlatformSettings(nextSettings);
+    setManuallyEditedPlatforms({});
     setFacebookCrossPostEnabled(loadedPlats.includes('facebook'));
     setHasInteracted(false);
     setShowDrafts(false);
@@ -1128,6 +1154,7 @@ export function PostingPage() {
     setMediaEditsByPlatform({});
     setSelectedMediaIdsByPlatform({});
     setCaptionOverrides({});
+    setManuallyEditedPlatforms({});
     setPlatformSettings(createAllDefaultPlatformDrafts());
     setSharedMediaError(null);
     setPublishStatus(null);
@@ -1176,123 +1203,237 @@ export function PostingPage() {
     }
   };
 
-  const runAiGeneration = async (forceOverwrite: boolean) => {
+  const runAiGeneration = async (
+    forceOverwrite: boolean,
+    opts?: {
+      scope?: 'all' | 'active';
+      promptOverride?: string;
+      instructions?: string;
+    },
+  ) => {
+    if (isGeneratingAi) return;
+    const effectiveScope = opts?.scope ?? aiScope;
     const targets: PublishablePlatform[] =
-      aiScope === 'active' ? [activeEditorPlatform] : selectedPlatforms;
+      effectiveScope === 'active' ? [activeEditorPlatform] : selectedPlatforms;
 
-    if (!forceOverwrite && sharedCaption.trim()) {
-      setAiOverwriteConfirmOpen(true);
+    if (targets.length === 0) {
+      addToast({
+        title: 'Select at least one platform',
+        description: 'Choose one or more platforms before generating AI descriptions.',
+        variant: 'info',
+      });
       return;
     }
 
-    setIsGeneratingAi(true);
-    try {
-      const postOut = await persistDraftAndVariants(false);
-      if (!postOut) return;
+    const seedDescription = (opts?.promptOverride ?? aiBriefPrompt).trim() || sharedCaption.trim();
+    const collectedMediaIds = Array.from(
+      new Set([
+        ...sharedMedia.map((m) => m.id),
+        ...targets.flatMap((p) => platformDrafts[p].mediaGallery.map((m) => m.id)),
+      ]),
+    );
 
+    if (!seedDescription && collectedMediaIds.length === 0) {
+      setAiScope(effectiveScope);
+      setAiModalOpen(true);
+      addToast({
+        title: 'Add a short description or upload media',
+        description: 'Enter a topic brief or attach an image/video for Gemini AI to write from.',
+        variant: 'info',
+      });
+      return;
+    }
+
+    const hasEditedTargets = targets.some(
+      (p) =>
+        manuallyEditedPlatforms[p] ||
+        (typeof captionOverrides[p] === 'string' &&
+          captionOverrides[p] !== '' &&
+          !platformSettings[p].isAiGenerated),
+    );
+    if (!forceOverwrite && hasEditedTargets) {
+      setAiPendingConfirmScope({
+        scope: effectiveScope,
+        promptOverride: opts?.promptOverride,
+        instructions: opts?.instructions,
+      });
+      return;
+    }
+
+    const orderedTargets = targets.includes(activeEditorPlatform)
+      ? [activeEditorPlatform, ...targets.filter((p) => p !== activeEditorPlatform)]
+      : targets;
+
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+
+    setAiPendingConfirmScope(null);
+    setAiModalOpen(false);
+    setIsGeneratingAi(true);
+    setAiGeneratingTargetLabel(
+      orderedTargets.length === 1
+        ? PLATFORM_LABELS[orderedTargets[0]]
+        : `${orderedTargets.length} selected platforms`,
+    );
+
+    const applyGeneratedPlatform = (
+      p: PublishablePlatform,
+      gen: {
+        caption?: string;
+        title?: string | null;
+        hashtags?: string[];
+        tags?: string[];
+        keywords?: string[];
+        alt_text?: string | null;
+      },
+    ) => {
+      if (gen.caption !== undefined) {
+        setCaptionOverrides((prev) => ({
+          ...prev,
+          [p]: gen.caption as string,
+        }));
+      }
+      setPlatformSettings((prev) => {
+        const current = prev[p];
+        const nextTags =
+          Array.isArray(gen.tags) && gen.tags.length > 0 ? gen.tags : current.tags;
+        const nextHashtags =
+          Array.isArray(gen.hashtags) && gen.hashtags.length > 0
+            ? gen.hashtags
+            : Array.isArray(gen.keywords) && gen.keywords.length > 0
+              ? gen.keywords
+              : current.hashtags;
+        return {
+          ...prev,
+          [p]: {
+            ...current,
+            caption: gen.caption ?? current.caption,
+            title: gen.title !== undefined && gen.title !== null ? gen.title : current.title,
+            tags: nextTags,
+            hashtags: nextHashtags,
+            altText: gen.alt_text ?? current.altText,
+            isAiGenerated: true,
+          },
+        };
+      });
+    };
+
+    let completedCount = 0;
+
+    try {
       const platformFormats: Record<string, string> = {};
-      for (const p of selectedPlatforms) {
+      for (const p of orderedTargets) {
         platformFormats[p] = platformDrafts[p].contentType;
       }
 
-      const generatedPost = await aiContentService.generateForPost(postOut.id, {
-        description:
-          aiBriefPrompt.trim() ||
-          sharedCaption.trim() ||
-          'Create engaging social media posts.',
-        tone: aiTone,
-        preferred_language: aiLanguage,
-        platform_formats: platformFormats,
+      const targetAccountIdsForScope = selectedAccountIds.filter((accId) => {
+        const acc = accounts.find((a) => a.id === accId);
+        return acc && orderedTargets.includes(acc.platform as PublishablePlatform);
       });
 
-      const firstVariant = generatedPost.variants.find((v) => v.platform === activeEditorPlatform) ??
-        generatedPost.variants[0];
+      const res = await aiContentService.generateDescriptionsStream(
+        {
+          platforms: orderedTargets,
+          targetAccountIds: targetAccountIdsForScope,
+          mediaIds: collectedMediaIds,
+          description: seedDescription,
+          tone: aiTone,
+          preferredLanguage: aiLanguage,
+          keywords: sharedHashtags,
+          postFormat: toInstagramLegacyFormat(platformDrafts.instagram.contentType),
+          platformFormats,
+          instructions: opts?.instructions,
+        },
+        {
+          signal: controller.signal,
+          onStatus: (status) => {
+            if (status.stage === 'preparing_media') {
+              setAiGeneratingTargetLabel('preparing attached media');
+            } else {
+              setAiGeneratingTargetLabel(
+                orderedTargets.length === 1
+                  ? PLATFORM_LABELS[orderedTargets[0]]
+                  : `${orderedTargets.length} selected platforms`,
+              );
+            }
+          },
+          onPlatformDelta: (delta) => {
+            if (delta.caption !== undefined) {
+              setCaptionOverrides((prev) => ({
+                ...prev,
+                [delta.platform]: delta.caption as string,
+              }));
+            }
+            setPlatformSettings((prev) => ({
+              ...prev,
+              [delta.platform]: {
+                ...prev[delta.platform],
+                caption: delta.caption ?? prev[delta.platform].caption,
+                title: delta.title ?? prev[delta.platform].title,
+                isAiGenerated: true,
+              },
+            }));
+            setAiGeneratingTargetLabel(`streaming ${PLATFORM_LABELS[delta.platform]}`);
+          },
+          onPlatformComplete: ({ platform, data }) => {
+            completedCount += 1;
+            applyGeneratedPlatform(platform, data);
+            setManuallyEditedPlatforms((prev) => ({ ...prev, [platform]: false }));
+            if (orderedTargets.length > 1) {
+              setAiGeneratingTargetLabel(
+                `${completedCount}/${orderedTargets.length} platforms ready`,
+              );
+            }
+          },
+        },
+      );
 
-      if (aiScope === 'all') {
-        if (firstVariant?.caption) setSharedCaption(firstVariant.caption);
-        for (const p of targets) {
-          const v = generatedPost.variants.find((item) => item.platform === p);
-          if (!v) continue;
-          setPlatformSettings((prev) => ({
-            ...prev,
-            [p]: {
-              ...prev[p],
-              title: v.title ?? prev[p].title,
-              tags: Array.isArray(v.tags) && v.tags.length > 0 ? v.tags : prev[p].tags,
-              hashtags:
-                Array.isArray(v.hashtags) && v.hashtags.length > 0 ? v.hashtags : prev[p].hashtags,
-              isAiGenerated: true,
-            },
-          }));
-        }
-      } else {
-        const v = generatedPost.variants.find((item) => item.platform === activeEditorPlatform);
-        if (v) {
-          if (v.caption) setCaptionOverrides((prev) => ({ ...prev, [activeEditorPlatform]: v.caption }));
-          setPlatformSettings((prev) => ({
-            ...prev,
-            [activeEditorPlatform]: {
-              ...prev[activeEditorPlatform],
-              title: v.title ?? prev[activeEditorPlatform].title,
-              tags:
-                Array.isArray(v.tags) && v.tags.length > 0
-                  ? v.tags
-                  : prev[activeEditorPlatform].tags,
-              isAiGenerated: true,
-            },
-          }));
-        }
+      const generatedMap = res.descriptions_by_platform ?? {};
+      for (const p of orderedTargets) {
+        const gen = generatedMap[p];
+        if (!gen) continue;
+        applyGeneratedPlatform(p, gen);
       }
 
-      setCurrentPostVersion(generatedPost.version);
-      setAiModalOpen(false);
+      setManuallyEditedPlatforms((prev) => {
+        const next = { ...prev };
+        for (const p of orderedTargets) {
+          next[p] = false;
+        }
+        return next;
+      });
+      setHasInteracted(true);
       addToast({
-        title: 'AI copy ready for review',
+        title: `Generated AI copy for ${orderedTargets.length === 1 ? PLATFORM_LABELS[orderedTargets[0]] : `${orderedTargets.length} platforms`}`,
+        description: `Model: ${res.model}. Review or edit before publishing.`,
         variant: 'success',
       });
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       addToast({
         title: 'AI generation failed',
         description: getApiErrorMessage(err),
         variant: 'error',
       });
     } finally {
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+      }
       setIsGeneratingAi(false);
+      setAiGeneratingTargetLabel('');
     }
   };
 
-  const handleRegenerateActiveAccount = async (accountId: string) => {
-    setIsGeneratingAi(true);
-    try {
-      const postOut = await persistDraftAndVariants(true);
-      if (!postOut) return;
-      const updated = await aiContentService.regenerateVariant(postOut.id, {
-        social_account_id: accountId,
-        platform: activeEditorPlatform,
-        content_type: activeDraft.contentType,
-        instructions: aiBriefPrompt.trim() || undefined,
-      });
-      const updatedVariant = updated.variants.find((v) => v.social_account_id === accountId);
-      if (updatedVariant) {
-        setCaptionOverrides((prev) => ({
-          ...prev,
-          [activeEditorPlatform]: updatedVariant.caption ?? prev[activeEditorPlatform],
-        }));
-        setCurrentPostVersion(updated.version);
-        addToast({
-          title: 'Caption refreshed for active account preview',
-          variant: 'success',
-        });
-      }
-    } catch (err) {
-      addToast({
-        title: 'Regeneration failed',
-        description: getApiErrorMessage(err),
-        variant: 'error',
-      });
-    } finally {
-      setIsGeneratingAi(false);
-    }
+  const handleRegenerateActivePlatform = async () => {
+    await runAiGeneration(false, {
+      scope: 'active',
+      instructions:
+        aiBriefPrompt.trim() ||
+        `Produce a fresh alternative variation specifically tailored for ${PLATFORM_LABELS[activeEditorPlatform]}.`,
+    });
   };
 
   const startStatusTracking = (postId: string, initialStatus: PublishStatusResponse) => {
@@ -1630,7 +1771,7 @@ export function PostingPage() {
             <button
               type="button"
               disabled={isGeneratingAi}
-              onClick={() => void handleRegenerateActiveAccount(resolvedPreviewAuthor.account!.id)}
+              onClick={() => void handleRegenerateActivePlatform()}
               title="Regenerate caption for active account"
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] font-semibold text-[var(--fg-ink)] hover:border-[var(--accent)]"
             >
@@ -2045,31 +2186,40 @@ export function PostingPage() {
             </div>
 
             {/* Single Shared Caption / Description Card */}
-            <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+            <div className="space-y-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <label
                     htmlFor="shared-caption-input"
                     className="text-xs font-bold text-[var(--fg-ink)]"
                   >
                     {hasExplicitCaptionOverride
-                      ? `${PLATFORM_LABELS[activeEditorPlatform]} Custom Caption`
-                      : 'Caption'}
+                      ? `${PLATFORM_LABELS[activeEditorPlatform]} Description`
+                      : 'Description'}
                   </label>
+                  {activeDraft.isAiGenerated && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--fg-ink)]">
+                      <Sparkles size={10} className="text-[var(--accent)]" /> AI
+                    </span>
+                  )}
                   {hasExplicitCaptionOverride && (
                     <button
                       type="button"
-                      onClick={() =>
-                        setCaptionOverrides((prev) => ({ ...prev, [activeEditorPlatform]: null }))
-                      }
+                      onClick={() => {
+                        setCaptionOverrides((prev) => ({ ...prev, [activeEditorPlatform]: null }));
+                        setManuallyEditedPlatforms((prev) => ({
+                          ...prev,
+                          [activeEditorPlatform]: false,
+                        }));
+                      }}
                       className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]"
                     >
-                      <RotateCcw size={10} /> Reset to Shared Caption
+                      <RotateCcw size={10} /> Reset to Shared
                     </button>
                   )}
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span
                     className={`text-[11px] font-semibold tabular-nums ${
                       activeDraft.caption.length > activeCharLimit
@@ -2082,32 +2232,139 @@ export function PostingPage() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => {
-                      setAiScope('all');
-                      setAiModalOpen(true);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1 text-[11px] font-bold text-[var(--fg-ink)] transition hover:bg-[var(--accent)] hover:text-[#1B1B1B]"
+                    disabled={isGeneratingAi}
+                    onClick={() => void runAiGeneration(false, { scope: 'all' })}
+                    className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-bold text-[#1B1B1B] transition hover:opacity-90 disabled:opacity-60"
                   >
-                    <Sparkles size={12} /> AI
+                    {isGeneratingAi ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <Sparkles size={12} />
+                    )}
+                    <span>{isGeneratingAi ? 'Generating...' : 'Generate with AI'}</span>
                   </button>
                 </div>
               </div>
 
+              {/* AI Language, Tone, Regenerate Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-muted)] px-2.5 py-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <select
+                    aria-label="AI output language"
+                    value={aiLanguage}
+                    disabled={isGeneratingAi}
+                    onChange={(e) => setAiLanguage(e.target.value)}
+                    className="min-h-7 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[11px] font-medium text-[var(--fg-ink)] outline-none focus:border-[var(--accent)]"
+                  >
+                    {INDIAN_LANGUAGES.map((lang) => (
+                      <option key={lang.value} value={lang.value}>
+                        {lang.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="AI tone"
+                    value={aiTone}
+                    disabled={isGeneratingAi}
+                    onChange={(e) =>
+                      setAiTone(
+                        e.target.value as 'professional' | 'engaging' | 'casual' | 'concise',
+                      )
+                    }
+                    className="min-h-7 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[11px] font-medium text-[var(--fg-ink)] outline-none focus:border-[var(--accent)]"
+                  >
+                    <option value="engaging">Engaging</option>
+                    <option value="professional">Professional</option>
+                    <option value="casual">Casual</option>
+                    <option value="concise">Concise</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    disabled={isGeneratingAi}
+                    onClick={() => setAiModalOpen(true)}
+                    className="inline-flex min-h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[11px] font-semibold text-[var(--fg-muted)] transition hover:border-[var(--border-strong)] hover:text-[var(--fg-ink)]"
+                  >
+                    <SlidersHorizontal size={11} />
+                    <span>Brief / Options</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isGeneratingAi || selectedPlatforms.length === 0}
+                    onClick={() => void handleRegenerateActivePlatform()}
+                    title={`Regenerate description for ${PLATFORM_LABELS[activeEditorPlatform]} only`}
+                    className="inline-flex min-h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-[11px] font-semibold text-[var(--fg-ink)] transition hover:border-[var(--accent)] disabled:opacity-50"
+                  >
+                    <RefreshCw size={11} className={isGeneratingAi ? 'animate-spin' : ''} />
+                    <span>Regenerate {PLATFORM_LABELS[activeEditorPlatform]}</span>
+                  </button>
+
+                  {selectedPlatforms.length > 1 && (
+                    <button
+                      type="button"
+                      disabled={isGeneratingAi}
+                      onClick={() =>
+                        void runAiGeneration(false, {
+                          scope: 'all',
+                          instructions:
+                            aiBriefPrompt.trim() ||
+                            'Write fresh, distinct platform-native variations.',
+                        })
+                      }
+                      className="inline-flex min-h-7 items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 text-[11px] font-semibold text-[var(--fg-ink)] transition hover:bg-[var(--accent)] hover:text-[#1B1B1B] disabled:opacity-50"
+                    >
+                      <RefreshCw size={11} className={isGeneratingAi ? 'animate-spin' : ''} />
+                      <span>Regenerate All ({selectedPlatforms.length})</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {isGeneratingAi && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex items-center gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs font-medium text-[var(--fg-ink)]"
+                >
+                  <Sparkles size={14} className="shrink-0 animate-pulse text-[var(--accent)]" />
+                  <span className="flex-1">
+                    Generating tailored descriptions with Gemini AI ({aiGeneratingTargetLabel || 'selected platforms'})...
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => aiAbortRef.current?.abort()}
+                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] font-semibold text-[var(--fg-muted)] transition hover:text-[var(--fg-ink)]"
+                  >
+                    Stop
+                  </button>
+                  <Loader2 size={14} className="shrink-0 animate-spin text-[var(--accent)]" />
+                </div>
+              )}
+
               <textarea
                 id="shared-caption-input"
                 rows={4}
+                disabled={isGeneratingAi}
                 value={activeDraft.caption}
                 onChange={(e) => {
                   const val = e.target.value;
                   setHasInteracted(true);
                   if (hasExplicitCaptionOverride) {
+                    setManuallyEditedPlatforms((prev) => ({
+                      ...prev,
+                      [activeEditorPlatform]: true,
+                    }));
                     setCaptionOverrides((prev) => ({ ...prev, [activeEditorPlatform]: val }));
                   } else {
                     setSharedCaption(val);
                   }
                 }}
-                placeholder="Write your caption once..."
-                className="w-full resize-y rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-xs leading-relaxed text-[var(--fg-ink)] placeholder:text-[var(--fg-muted)] outline-none focus:border-[var(--accent)]"
+                placeholder="Write your post idea or description, attach optional media, and click Generate with AI..."
+                className="w-full resize-y rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-xs leading-relaxed text-[var(--fg-ink)] placeholder:text-[var(--fg-muted)] outline-none focus:border-[var(--accent)] disabled:opacity-60"
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -2878,12 +3135,17 @@ export function PostingPage() {
             </div>
             <div className="space-y-1">
               <label className="text-[11px] font-semibold text-[var(--fg-muted)]">Language</label>
-              <input
-                type="text"
+              <select
                 value={aiLanguage}
                 onChange={(e) => setAiLanguage(e.target.value)}
                 className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 text-xs text-[var(--fg-ink)] outline-none"
-              />
+              >
+                {INDIAN_LANGUAGES.map((lang) => (
+                  <option key={lang.value} value={lang.value}>
+                    {lang.label}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
 
@@ -2898,23 +3160,27 @@ export function PostingPage() {
             <button
               type="button"
               disabled={isGeneratingAi}
-              onClick={() => void runAiGeneration(false)}
+              onClick={() => void runAiGeneration(false, { scope: aiScope })}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-[#1B1B1B] disabled:opacity-50"
             >
               {isGeneratingAi ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-              Generate Drafts
+              Generate with AI
             </button>
           </div>
         </div>
       </Modal>
 
       <ConfirmDialog
-        open={aiOverwriteConfirmOpen}
-        onClose={() => setAiOverwriteConfirmOpen(false)}
-        onConfirm={() => void runAiGeneration(true)}
-        title="Replace existing caption?"
-        description="Replace your current caption with freshly generated AI copy? You can review everything before publishing."
-        confirmLabel="Replace Copy"
+        open={aiPendingConfirmScope !== null}
+        onClose={() => setAiPendingConfirmScope(null)}
+        onConfirm={() => {
+          const pending = aiPendingConfirmScope;
+          if (!pending) return;
+          void runAiGeneration(true, pending);
+        }}
+        title="Replace manually edited descriptions?"
+        description="One or more selected platforms have manually edited content. Replace them with freshly generated Gemini AI descriptions? Unselected platforms will remain untouched."
+        confirmLabel="Replace Edited Copy"
       />
 
       <ConfirmDialog

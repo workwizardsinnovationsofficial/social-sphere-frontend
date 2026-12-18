@@ -486,6 +486,142 @@ export const apiClient = {
     const env = await coreRequest<T>('POST', path, formData, options);
     return env.data;
   },
+
+  async postStream(
+    path: string,
+    body: unknown,
+    handlers: {
+      signal?: AbortSignal;
+      onEvent: (eventName: string, data: unknown) => void;
+    },
+    hasRetriedAuth = false,
+  ): Promise<void> {
+    const cleanPath = path.startsWith('/') ? path : `/${path}`;
+    if (
+      inMemoryAccessToken &&
+      inMemoryAccessExpiresAtMs !== null &&
+      inMemoryAccessExpiresAtMs - Date.now() < 25_000
+    ) {
+      await executeRefresh();
+    }
+
+    const headers: Record<string, string> = {
+      Accept: 'text/event-stream',
+      'Content-Type': 'application/json',
+    };
+    if (inMemoryAccessToken) {
+      headers['Authorization'] = `Bearer ${inMemoryAccessToken}`;
+    }
+    const csrf = readCsrfCookie();
+    if (csrf) {
+      headers['X-CSRF-Token'] = csrf;
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(buildApiUrl(cleanPath), {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify(body),
+        signal: handlers.signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      throw new ApiError({
+        status: 0,
+        code: 'NETWORK_ERROR',
+        message:
+          'Unable to reach the SocialSphere backend server. Please verify the API service is running.',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    if (!response.ok) {
+      const apiError = await parseErrorResponse(response);
+      const canAutoRetryAfterRefresh =
+        !hasRetriedAuth &&
+        response.status === 401 &&
+        (apiError.code === 'TOKEN_EXPIRED' ||
+          apiError.code === 'UNAUTHORIZED' ||
+          (Boolean(readCsrfCookie()) && apiError.code === 'TOKEN_INVALID'));
+      if (canAutoRetryAfterRefresh) {
+        const refreshed = await executeRefresh();
+        if (refreshed) {
+          return apiClient.postStream(path, body, handlers, true);
+        }
+        if (lastRefreshRejectedSession) {
+          unauthorizedHandler?.();
+        }
+      }
+      if (
+        response.status === 403 &&
+        (apiError.code === 'EMAIL_NOT_VERIFIED' ||
+          apiError.code === 'EMAIL_VERIFICATION_REQUIRED')
+      ) {
+        verificationRequiredHandler?.(apiError);
+      }
+      throw apiError;
+    }
+
+    if (!response.body) {
+      throw new ApiError({
+        status: 500,
+        code: 'STREAM_UNSUPPORTED',
+        message: 'Streaming response body is unavailable.',
+      });
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    const emitFrame = (rawFrame: string) => {
+      const lines = rawFrame.split(/\r?\n/);
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of lines) {
+        if (!line || line.startsWith(':')) continue;
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const joined = dataLines.join('\n');
+      try {
+        handlers.onEvent(eventName, JSON.parse(joined));
+      } catch {
+        handlers.onEvent(eventName, joined);
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+        let boundaryMatch: RegExpExecArray | null;
+        while ((boundaryMatch = /\r?\n\r?\n/.exec(buffer)) !== null) {
+          const frame = buffer.slice(0, boundaryMatch.index);
+          buffer = buffer.slice(boundaryMatch.index + boundaryMatch[0].length);
+          if (frame.trim()) {
+            emitFrame(frame);
+          }
+        }
+      }
+      if (done) {
+        const tail = decoder.decode();
+        if (tail) buffer += tail;
+        if (buffer.trim()) {
+          emitFrame(buffer);
+        }
+        break;
+      }
+    }
+  },
 };
 
 export function getApiErrorMessage(err: unknown, fallback = 'Something went wrong.'): string {
